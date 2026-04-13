@@ -26,12 +26,15 @@ export async function registerRoutes(fastify: FastifyInstance) {
   await fastify.register(subscriptionRoutes, { prefix: '/api/subscriptions' });
   await fastify.register(participantRoutes, { prefix: '/api/participants' });
 
-  // Health check
-  fastify.get('/health', async (request, reply) => {
-    return reply.send({
-      status: 'ok',
-      timestamp: new Date().toISOString(),
-      uptime: process.uptime(),
-    });
+  const healthPayload = () => ({
+    status: 'ok' as const,
+    timestamp: new Date().toISOString(),
+    uptime: process.uptime(),
   });
+
+  // Health check (raiz — Render, probes)
+  fastify.get('/health', async (_request, reply) => reply.send(healthPayload()));
+
+  // Mesmo contrato sob /api (clientes que usam base URL .../api como no Next)
+  fastify.get('/api/health', async (_request, reply) => reply.send(healthPayload()));
 }

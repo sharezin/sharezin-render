@@ -65,7 +65,7 @@ async function start() {
     await server.listen({ port: PORT, host: HOST });
 
     console.log(`🚀 Server running on http://${HOST}:${PORT}`);
-    console.log(`📚 API Documentation available at http://${HOST}:${PORT}/health`);
+    console.log(`📚 Health: http://${HOST}:${PORT}/health ou http://${HOST}:${PORT}/api/health`);
   } catch (error) {
     console.error('Error starting server:', error);
     process.exit(1);
