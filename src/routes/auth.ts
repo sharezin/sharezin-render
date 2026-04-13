@@ -51,6 +51,7 @@ export async function authRoutes(fastify: FastifyInstance) {
         // Gerar token JWT (usando Fastify JWT)
         const token = fastify.jwt.sign({
           id: user.id,
+          userId: user.id,
           email: user.email,
         });
 
@@ -129,6 +130,7 @@ export async function authRoutes(fastify: FastifyInstance) {
         // Gerar token JWT
         const token = fastify.jwt.sign({
           id: user.id,
+          userId: user.id,
           email: user.email,
         });
 

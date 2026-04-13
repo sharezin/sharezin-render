@@ -9,9 +9,16 @@ export const authenticate = async (
     await request.jwtVerify();
     
     // Adicionar usuário ao request
-    const payload = request.user as { id: string; email: string };
+    const payload = request.user as { id?: string; userId?: string; email: string };
+    const id = payload.id ?? payload.userId;
+    if (!id) {
+      return reply.status(401).send({
+        error: { message: 'Invalid token payload', statusCode: 401 },
+      });
+    }
     request.userPayload = {
-      id: payload.id,
+      id,
+      userId: id,
       email: payload.email,
     };
   } catch (error) {

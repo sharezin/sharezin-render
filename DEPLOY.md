@@ -73,3 +73,12 @@ Após o deploy, verifique:
 - `render.yaml` - Configuração opcional do Render (se usar Blueprint)
 - `prisma.config.ts` - Configuração do Prisma 7
 - `prisma/schema.prisma` - Schema do banco de dados
+
+## Verificação pós-release (MCP no Cursor)
+
+Após merge/deploy, você pode validar com os MCPs configurados:
+
+- **Render:** `list_deploys` (último deploy `live`), `list_logs` no `serviceId` do web service se houver 5xx.
+- **Supabase:** `get_advisors` (tipo `security`) após mudanças em SQL/RLS; `execute_sql` só para consultas pontuais (não expor segredos no chat).
+
+Isso não substitui CI nem testes manuais da API.

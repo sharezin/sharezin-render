@@ -3,6 +3,8 @@ import { FastifyRequest } from 'fastify';
 // Authentication
 export interface UserPayload {
   id: string;
+  /** Alias de `id` para compatibilidade com o frontend Next (JWT decoder). */
+  userId: string;
   email: string;
 }
 

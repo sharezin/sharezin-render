@@ -146,6 +146,187 @@ export async function receiptRoutes(fastify: FastifyInstance) {
     }
   );
 
+  // GET /api/receipts/dashboard-stats - Estatísticas do dashboard (antes de /:id)
+  fastify.get<{ Querystring: { year?: string } }>(
+    '/dashboard-stats',
+    { preHandler: [authenticate] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      try {
+        if (!request.userPayload) {
+          return reply.status(401).send({
+            error: {
+              message: 'Não autenticado',
+              statusCode: 401,
+            },
+          });
+        }
+
+        const userId = request.userPayload.id;
+        const query = request.query as { year?: string };
+        const year = query.year
+          ? parseInt(query.year, 10)
+          : new Date().getFullYear();
+
+        const expenses = await prisma.userReceiptExpense.findMany({
+          where: {
+            userId,
+            isClosed: true,
+            receiptDate: {
+              gte: new Date(`${year}-01-01`),
+              lt: new Date(`${year + 1}-01-01`),
+            },
+          },
+          orderBy: {
+            receiptDate: 'asc',
+          },
+        });
+
+        const expensesByPeriodMap = new Map<string, { total: number; receiptCount: number }>();
+        expenses.forEach((expense) => {
+          const period = expense.periodMonth;
+          if (!period) return;
+          const current = expensesByPeriodMap.get(period) || { total: 0, receiptCount: 0 };
+          expensesByPeriodMap.set(period, {
+            total: current.total + Number(expense.totalSpent),
+            receiptCount: current.receiptCount + 1,
+          });
+        });
+
+        const expensesByPeriod = Array.from(expensesByPeriodMap.entries())
+          .map(([period, data]) => ({
+            period,
+            total: data.total,
+            receiptCount: data.receiptCount,
+          }))
+          .sort((a, b) => a.period.localeCompare(b.period));
+
+        const expensesByDayMap = new Map<string, { total: number; receiptCount: number }>();
+        expenses.forEach((expense) => {
+          const day = expense.periodDay;
+          if (!day) return;
+          const current = expensesByDayMap.get(day) || { total: 0, receiptCount: 0 };
+          expensesByDayMap.set(day, {
+            total: current.total + Number(expense.totalSpent),
+            receiptCount: current.receiptCount + 1,
+          });
+        });
+
+        const expensesByDay = Array.from(expensesByDayMap.entries())
+          .map(([day, data]) => ({
+            day,
+            total: data.total,
+            receiptCount: data.receiptCount,
+          }))
+          .sort((a, b) => a.day.localeCompare(b.day));
+
+        const expenseDistributionMap = new Map<
+          string,
+          {
+            receiptId: string;
+            receiptTitle: string;
+            receiptDate: string;
+            totalSpent: number;
+            isClosed: boolean;
+          }
+        >();
+
+        expenses.forEach((expense) => {
+          const key = expense.receiptId;
+          if (!key) return;
+          const current = expenseDistributionMap.get(key);
+          if (current) {
+            expenseDistributionMap.set(key, {
+              ...current,
+              totalSpent: current.totalSpent + Number(expense.totalSpent),
+            });
+          } else {
+            expenseDistributionMap.set(key, {
+              receiptId: key,
+              receiptTitle: expense.receiptTitle || '',
+              receiptDate: expense.receiptDate.toISOString(),
+              totalSpent: Number(expense.totalSpent),
+              isClosed: expense.isClosed,
+            });
+          }
+        });
+
+        const expenseDistribution = Array.from(expenseDistributionMap.values()).sort(
+          (a, b) => new Date(b.receiptDate).getTime() - new Date(a.receiptDate).getTime()
+        );
+
+        return reply.send({
+          expensesByPeriod,
+          expensesByDay,
+          expenseDistribution,
+        });
+      } catch (error) {
+        console.error('Error fetching dashboard stats:', error);
+        return reply.status(500).send({
+          error: {
+            message: 'Erro ao buscar estatísticas',
+            statusCode: 500,
+          },
+        });
+      }
+    }
+  );
+
+  // GET /api/receipts/invite/:inviteCode - Buscar recibo por código de convite (antes de /:id)
+  fastify.get<{ Params: { inviteCode: string } }>(
+    '/invite/:inviteCode',
+    async (
+      request: FastifyRequest<{ Params: { inviteCode: string } }>,
+      reply: FastifyReply
+    ) => {
+      try {
+        const inviteCodeNormalized = request.params.inviteCode.trim().toUpperCase();
+
+        const receipt = await prisma.receipt.findUnique({
+          where: { inviteCode: inviteCodeNormalized },
+          include: {
+            receiptParticipants: {
+              include: {
+                participant: {
+                  include: {
+                    user: true,
+                  },
+                },
+              },
+            },
+            receiptItems: true,
+            pendingParticipants: {
+              include: {
+                user: true,
+              },
+            },
+            deletionRequests: true,
+          },
+        });
+
+        if (!receipt) {
+          return reply.status(404).send({
+            error: {
+              message: 'Código de convite inválido',
+              statusCode: 404,
+            },
+          });
+        }
+
+        return reply.send({
+          receipt: formatReceiptResponse(receipt),
+        });
+      } catch (error) {
+        console.error('Error fetching receipt by invite code:', error);
+        return reply.status(500).send({
+          error: {
+            message: 'Erro ao processar requisição',
+            statusCode: 500,
+          },
+        });
+      }
+    }
+  );
+
   // GET /api/receipts/:id - Buscar recibo por ID
   fastify.get<{ Params: { id: string } }>(
     '/:id',
@@ -164,7 +345,6 @@ export async function receiptRoutes(fastify: FastifyInstance) {
         const { id } = request.params;
         const userId = request.userPayload.id;
 
-        // Verifica acesso
         const access = await checkReceiptAccess(userId, id);
         if (!access.hasAccess) {
           return reply.status(403).send({
@@ -175,7 +355,6 @@ export async function receiptRoutes(fastify: FastifyInstance) {
           });
         }
 
-        // Busca recibo completo
         const receipt = await prisma.receipt.findUnique({
           where: { id },
           include: {
@@ -212,62 +391,6 @@ export async function receiptRoutes(fastify: FastifyInstance) {
         });
       } catch (error) {
         console.error('Error fetching receipt:', error);
-        return reply.status(500).send({
-          error: {
-            message: 'Erro ao processar requisição',
-            statusCode: 500,
-          },
-        });
-      }
-    }
-  );
-
-  // GET /api/receipts/invite/:inviteCode - Buscar recibo por código de convite
-  fastify.get<{ Params: { inviteCode: string } }>(
-    '/invite/:inviteCode',
-    async (
-      request: FastifyRequest<{ Params: { inviteCode: string } }>,
-      reply: FastifyReply
-    ) => {
-      try {
-        const { inviteCode } = request.params;
-
-        const receipt = await prisma.receipt.findUnique({
-          where: { inviteCode },
-          include: {
-            receiptParticipants: {
-              include: {
-                participant: {
-                  include: {
-                    user: true,
-                  },
-                },
-              },
-            },
-            receiptItems: true,
-            pendingParticipants: {
-              include: {
-                user: true,
-              },
-            },
-            deletionRequests: true,
-          },
-        });
-
-        if (!receipt) {
-          return reply.status(404).send({
-            error: {
-              message: 'Código de convite inválido',
-              statusCode: 404,
-            },
-          });
-        }
-
-        return reply.send({
-          receipt: formatReceiptResponse(receipt),
-        });
-      } catch (error) {
-        console.error('Error fetching receipt by invite code:', error);
         return reply.status(500).send({
           error: {
             message: 'Erro ao processar requisição',
@@ -1322,135 +1445,6 @@ export async function receiptRoutes(fastify: FastifyInstance) {
         return reply.status(500).send({
           error: {
             message: 'Erro ao buscar user IDs',
-            statusCode: 500,
-          },
-        });
-      }
-    }
-  );
-
-  // GET /api/receipts/dashboard-stats - Estatísticas do dashboard
-  fastify.get<{ Querystring: { year?: string } }>(
-    '/dashboard-stats',
-    { preHandler: [authenticate] },
-    async (request: FastifyRequest, reply: FastifyReply) => {
-      try {
-        if (!request.userPayload) {
-          return reply.status(401).send({
-            error: {
-              message: 'Não autenticado',
-              statusCode: 401,
-            },
-          });
-        }
-
-        const userId = request.userPayload.id;
-        const query = request.query as { year?: string };
-        const year = query.year
-          ? parseInt(query.year, 10)
-          : new Date().getFullYear();
-
-        // Busca despesas do usuário (apenas recibos fechados)
-        const expenses = await prisma.userReceiptExpense.findMany({
-          where: {
-            userId,
-            isClosed: true,
-            receiptDate: {
-              gte: new Date(`${year}-01-01`),
-              lt: new Date(`${year + 1}-01-01`),
-            },
-          },
-          orderBy: {
-            receiptDate: 'asc',
-          },
-        });
-
-        // Agrupa por período (mês)
-        const expensesByPeriodMap = new Map<string, { total: number; receiptCount: number }>();
-        expenses.forEach((expense) => {
-          const period = expense.periodMonth;
-          if (!period) return;
-          const current = expensesByPeriodMap.get(period) || { total: 0, receiptCount: 0 };
-          expensesByPeriodMap.set(period, {
-            total: current.total + Number(expense.totalSpent),
-            receiptCount: current.receiptCount + 1,
-          });
-        });
-
-        const expensesByPeriod = Array.from(expensesByPeriodMap.entries())
-          .map(([period, data]) => ({
-            period,
-            total: data.total,
-            receiptCount: data.receiptCount,
-          }))
-          .sort((a, b) => a.period.localeCompare(b.period));
-
-        // Agrupa por dia
-        const expensesByDayMap = new Map<string, { total: number; receiptCount: number }>();
-        expenses.forEach((expense) => {
-          const day = expense.periodDay;
-          if (!day) return;
-          const current = expensesByDayMap.get(day) || { total: 0, receiptCount: 0 };
-          expensesByDayMap.set(day, {
-            total: current.total + Number(expense.totalSpent),
-            receiptCount: current.receiptCount + 1,
-          });
-        });
-
-        const expensesByDay = Array.from(expensesByDayMap.entries())
-          .map(([day, data]) => ({
-            day,
-            total: data.total,
-            receiptCount: data.receiptCount,
-          }))
-          .sort((a, b) => a.day.localeCompare(b.day));
-
-        // Distribuição de gastos
-        const expenseDistributionMap = new Map<
-          string,
-          {
-            receiptId: string;
-            receiptTitle: string;
-            receiptDate: string;
-            totalSpent: number;
-            isClosed: boolean;
-          }
-        >();
-
-        expenses.forEach((expense) => {
-          const key = expense.receiptId;
-          if (!key) return;
-          const current = expenseDistributionMap.get(key);
-          if (current) {
-            expenseDistributionMap.set(key, {
-              ...current,
-              totalSpent: current.totalSpent + Number(expense.totalSpent),
-            });
-          } else {
-            expenseDistributionMap.set(key, {
-              receiptId: key,
-              receiptTitle: expense.receiptTitle || '',
-              receiptDate: expense.receiptDate.toISOString(),
-              totalSpent: Number(expense.totalSpent),
-              isClosed: expense.isClosed,
-            });
-          }
-        });
-
-        const expenseDistribution = Array.from(expenseDistributionMap.values()).sort(
-          (a, b) => new Date(b.receiptDate).getTime() - new Date(a.receiptDate).getTime()
-        );
-
-        return reply.send({
-          expensesByPeriod,
-          expensesByDay,
-          expenseDistribution,
-        });
-      } catch (error) {
-        console.error('Error fetching dashboard stats:', error);
-        return reply.status(500).send({
-          error: {
-            message: 'Erro ao buscar estatísticas',
             statusCode: 500,
           },
         });
