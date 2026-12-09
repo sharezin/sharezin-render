@@ -1,16 +1,10 @@
-import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import { prisma } from '../config/database';
-import { authenticate } from '../middleware/auth';
-import {
-  CreateNotificationDto,
-  MarkNotificationsReadDto,
-  Notification,
-  NotificationType,
-} from '../types';
+import type { FastifyPluginAsync } from 'fastify';
+import { prisma } from '../lib/prisma.js';
+import { authenticate } from '../lib/auth.js';
+import { NOTIFICATION_TYPES, type NotificationType } from '../services/notificationService.js';
+import { canNotifyUserInReceipt } from '../services/receiptPermissionService.js';
 
-const PAGE_LIMIT = 25;
-
-function formatNotification(n: {
+function serializeNotification(n: {
   id: string;
   userId: string;
   type: string;
@@ -18,213 +12,182 @@ function formatNotification(n: {
   message: string;
   receiptId: string | null;
   relatedUserId: string | null;
-  isRead: boolean;
-  createdAt: Date;
-  updatedAt: Date;
-}): Notification {
+  isRead: boolean | null;
+  createdAt: Date | null;
+  updatedAt: Date | null;
+}) {
   return {
     id: n.id,
-    userId: n.userId,
-    type: n.type as NotificationType,
+    user_id: n.userId,
+    type: n.type,
     title: n.title,
     message: n.message,
-    receiptId: n.receiptId ?? undefined,
-    relatedUserId: n.relatedUserId ?? undefined,
-    isRead: n.isRead,
-    createdAt: n.createdAt.toISOString(),
-    updatedAt: n.updatedAt.toISOString(),
+    receipt_id: n.receiptId,
+    related_user_id: n.relatedUserId,
+    is_read: n.isRead ?? false,
+    created_at: n.createdAt,
+    updated_at: n.updatedAt,
   };
 }
 
-export async function notificationRoutes(fastify: FastifyInstance) {
-  fastify.get<{
-    Querystring: { unreadOnly?: string; page?: string };
-  }>(
+export const notificationsRoutes: FastifyPluginAsync = async (app) => {
+  app.get<{ Querystring: { unreadOnly?: string; unread_only?: string; page?: string } }>(
     '/',
-    { preHandler: [authenticate] },
-    async (request: FastifyRequest, reply: FastifyReply) => {
-      try {
-        const userId = request.userPayload!.id;
-        const q = request.query as { unreadOnly?: string; page?: string };
-        const page = Math.max(1, parseInt(q.page || '1', 10) || 1);
-        const unreadOnly = q.unreadOnly === 'true';
-        const skip = (page - 1) * PAGE_LIMIT;
+    { preHandler: authenticate },
+    async (request) => {
+      const userId = request.authUser!.id;
+      const unreadOnly =
+        request.query.unread_only === 'true';
+      const page = Math.max(1, parseInt(request.query.page ?? '1', 10) || 1);
+      const limit = 25;
+      const skip = (page - 1) * limit;
 
-        const where = {
-          userId,
-          ...(unreadOnly ? { isRead: false } : {}),
-        };
+      const where = unreadOnly ? { userId, isRead: false } : { userId };
 
-        const [rows, total] = await Promise.all([
-          prisma.notification.findMany({
-            where,
-            orderBy: { createdAt: 'desc' },
-            take: PAGE_LIMIT,
-            skip,
-          }),
-          prisma.notification.count({ where }),
-        ]);
+      const [notifications, total] = await Promise.all([
+        prisma.notification.findMany({
+          where,
+          orderBy: { createdAt: 'desc' },
+          skip,
+          take: limit,
+        }),
+        prisma.notification.count({ where }),
+      ]);
 
-        const totalPages = Math.max(1, Math.ceil(total / PAGE_LIMIT));
+      const totalPages = Math.ceil(total / limit);
 
-        return reply.send({
-          notifications: rows.map(formatNotification),
-          pagination: {
-            page,
-            limit: PAGE_LIMIT,
-            total,
-            totalPages,
-            hasMore: page < totalPages,
-          },
-        });
-      } catch (error) {
-        console.error('Error listing notifications:', error);
-        return reply.status(500).send({
-          error: { message: 'Erro ao listar notificações', statusCode: 500 },
-        });
-      }
-    }
+      return {
+        notifications: notifications.map(serializeNotification),
+        pagination: {
+          page,
+          limit,
+          total,
+          total_pages: totalPages,
+          has_more: page < totalPages,
+        },
+      };
+    },
   );
 
-  fastify.post<{ Body: CreateNotificationDto }>(
-    '/',
-    { preHandler: [authenticate] },
-    async (request: FastifyRequest<{ Body: CreateNotificationDto }>, reply: FastifyReply) => {
-      try {
-        const uid = request.userPayload!.id;
-        const body = request.body;
-        if (!body?.type || !body?.title || !body?.message) {
-          return reply.status(400).send({
-            error: { message: 'type, title e message são obrigatórios', statusCode: 400 },
-          });
-        }
-        if (body.userId && body.userId !== uid) {
-          return reply.status(403).send({
-            error: {
-              message: 'Só é permitido criar notificação para o próprio usuário',
-              statusCode: 403,
-            },
-          });
-        }
+  app.post<{
+    Body: {
+      user_id?: string;
+      type?: string;
+      title?: string;
+      message?: string;
+      receipt_id?: string;
+    };
+  }>('/', { preHandler: authenticate }, async (request, reply) => {
+    const senderId = request.authUser!.id;
+    const body = request.body ?? {};
+    const { user_id: userId, type, title, message, receipt_id: receiptId } = body;
 
-        await prisma.notification.create({
-          data: {
-            userId: uid,
-            type: body.type,
-            title: body.title,
-            message: body.message,
-            receiptId: body.receiptId ?? null,
-            relatedUserId: body.relatedUserId ?? null,
-            isRead: false,
-          },
-        });
-
-        return reply.status(201).send({ success: true });
-      } catch (error) {
-        console.error('Error creating notification:', error);
-        return reply.status(500).send({
-          error: { message: 'Erro ao criar notificação', statusCode: 500 },
-        });
-      }
+    if (!userId || !type || !title || !message || !receiptId) {
+      return reply.status(400).send({
+        error: 'Bad Request',
+        message: 'Campos obrigatórios: user_id, type, title, message, receipt_id',
+      });
     }
-  );
 
-  fastify.put<{ Body: MarkNotificationsReadDto }>(
-    '/',
-    { preHandler: [authenticate] },
-    async (request: FastifyRequest<{ Body: MarkNotificationsReadDto }>, reply: FastifyReply) => {
-      try {
-        const userId = request.userPayload!.id;
-        const body = request.body || {};
-
-        if (body.markAllAsRead) {
-          await prisma.notification.updateMany({
-            where: { userId, isRead: false },
-            data: { isRead: true },
-          });
-          return reply.send({ success: true });
-        }
-
-        if (body.notificationIds?.length) {
-          await prisma.notification.updateMany({
-            where: {
-              userId,
-              id: { in: body.notificationIds },
-            },
-            data: { isRead: true },
-          });
-          return reply.send({ success: true });
-        }
-
-        return reply.status(400).send({
-          error: {
-            message: 'Informe markAllAsRead: true ou notificationIds',
-            statusCode: 400,
-          },
-        });
-      } catch (error) {
-        console.error('Error updating notifications:', error);
-        return reply.status(500).send({
-          error: { message: 'Erro ao atualizar notificações', statusCode: 500 },
-        });
-      }
+    if (!NOTIFICATION_TYPES.includes(type as NotificationType)) {
+      return reply.status(400).send({ error: 'Bad Request', message: 'Tipo de notificação inválido' });
     }
-  );
 
-  fastify.put<{ Params: { id: string } }>(
+    // Só notifica dentro de um recibo compartilhado entre remetente e destinatário.
+    // Resposta única para "sem acesso ao recibo" e "destinatário fora do recibo" (evita enumeração).
+    const allowed = await canNotifyUserInReceipt(receiptId, senderId, userId);
+    if (!allowed) {
+      return reply.status(403).send({ error: 'Forbidden', message: 'Não autorizado a enviar esta notificação' });
+    }
+
+    await prisma.notification.create({
+      data: {
+        userId,
+        type,
+        title,
+        message,
+        receiptId,
+        // Sempre o próprio remetente: impede se passar por outro usuário
+        relatedUserId: senderId,
+        isRead: false,
+      },
+    });
+
+    return reply.status(201).send({ success: true });
+  });
+
+  app.put<{
+    Body: {
+      mark_all_as_read?: boolean;
+      notification_ids?: string[];
+    };
+  }>('/', { preHandler: authenticate }, async (request, reply) => {
+    const userId = request.authUser!.id;
+    const body = request.body ?? {};
+    const markAll = body.mark_all_as_read;
+    const ids = body.notification_ids;
+
+    if (markAll) {
+      await prisma.notification.updateMany({
+        where: { userId, isRead: false },
+        data: { isRead: true, updatedAt: new Date() },
+      });
+      return { success: true };
+    }
+
+    if (Array.isArray(ids)) {
+      await prisma.notification.updateMany({
+        where: { userId, id: { in: ids } },
+        data: { isRead: true, updatedAt: new Date() },
+      });
+      return { success: true };
+    }
+
+    return reply.status(400).send({ error: 'Bad Request', message: 'Parâmetros inválidos' });
+  });
+
+  app.put<{ Params: { id: string } }>(
     '/:id',
-    { preHandler: [authenticate] },
-    async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-      try {
-        const userId = request.userPayload!.id;
-        const { id } = request.params;
+    { preHandler: authenticate },
+    async (request, reply) => {
+      const userId = request.authUser!.id;
+      const { id } = request.params;
 
-        const res = await prisma.notification.updateMany({
-          where: { id, userId },
-          data: { isRead: true },
-        });
+      const result = await prisma.notification.updateMany({
+        where: { id, userId },
+        data: { isRead: true, updatedAt: new Date() },
+      });
 
-        if (res.count === 0) {
-          return reply.status(404).send({
-            error: { message: 'Notificação não encontrada', statusCode: 404 },
-          });
-        }
-
-        return reply.send({ success: true });
-      } catch (error) {
-        console.error('Error marking notification read:', error);
-        return reply.status(500).send({
-          error: { message: 'Erro ao atualizar notificação', statusCode: 500 },
+      if (result.count === 0) {
+        return reply.status(404).send({
+          error: 'Not Found',
+          message: 'Notificação não encontrada',
         });
       }
-    }
+
+      return { success: true };
+    },
   );
 
-  fastify.delete<{ Params: { id: string } }>(
+  app.delete<{ Params: { id: string } }>(
     '/:id',
-    { preHandler: [authenticate] },
-    async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-      try {
-        const userId = request.userPayload!.id;
-        const { id } = request.params;
+    { preHandler: authenticate },
+    async (request, reply) => {
+      const userId = request.authUser!.id;
+      const { id } = request.params;
 
-        const res = await prisma.notification.deleteMany({
-          where: { id, userId },
-        });
+      const result = await prisma.notification.deleteMany({
+        where: { id, userId },
+      });
 
-        if (res.count === 0) {
-          return reply.status(404).send({
-            error: { message: 'Notificação não encontrada', statusCode: 404 },
-          });
-        }
-
-        return reply.send({ success: true });
-      } catch (error) {
-        console.error('Error deleting notification:', error);
-        return reply.status(500).send({
-          error: { message: 'Erro ao remover notificação', statusCode: 500 },
+      if (result.count === 0) {
+        return reply.status(404).send({
+          error: 'Not Found',
+          message: 'Notificação não encontrada',
         });
       }
-    }
+
+      return { success: true };
+    },
   );
-}
+};
