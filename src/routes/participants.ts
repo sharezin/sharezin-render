@@ -1,80 +1,28 @@
-import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import { prisma } from '../config/database';
-import { authenticate } from '../middleware/auth';
+import type { FastifyPluginAsync } from 'fastify';
+import { prisma } from '../lib/prisma.js';
+import { authenticate } from '../lib/auth.js';
+import { canViewParticipantUser } from '../services/receiptPermissionService.js';
 
-/**
- * Verifica se o usuário autenticado pode ver o `userId` de um participante:
- * mesmo recibo (como criador ou como outro participante com conta).
- */
-async function canViewParticipantUserId(
-  viewerUserId: string,
-  participantId: string
-): Promise<boolean> {
-  const receiptLinks = await prisma.receiptParticipant.findMany({
-    where: { participantId },
-    select: { receiptId: true },
-  });
-  if (receiptLinks.length === 0) {
-    return false;
-  }
-  const receiptIds = receiptLinks.map((l) => l.receiptId);
+const NOT_FOUND = { error: 'Not Found', message: 'Participante não encontrado' };
 
-  const access = await prisma.receipt.findFirst({
-    where: {
-      id: { in: receiptIds },
-      OR: [
-        { creatorId: viewerUserId },
-        {
-          receiptParticipants: {
-            some: {
-              participant: { userId: viewerUserId },
-            },
-          },
-        },
-      ],
-    },
-    select: { id: true },
-  });
+export const participantsRoutes: FastifyPluginAsync = async (app) => {
+  app.get<{ Params: { id: string } }>('/:id/user-id', { preHandler: authenticate }, async (request, reply) => {
+    const viewerId = request.authUser!.id;
+    const { id } = request.params;
 
-  return !!access;
-}
-
-export async function participantRoutes(fastify: FastifyInstance) {
-  fastify.get<{ Params: { id: string } }>(
-    '/:id/user-id',
-    { preHandler: [authenticate] },
-    async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-      try {
-        const viewerUserId = request.userPayload!.id;
-        const { id } = request.params;
-
-        const participant = await prisma.participant.findUnique({
-          where: { id },
-          select: { id: true, userId: true },
-        });
-
-        if (!participant) {
-          return reply.status(404).send({
-            error: { message: 'Participante não encontrado', statusCode: 404 },
-          });
-        }
-
-        const allowed = await canViewParticipantUserId(viewerUserId, id);
-        if (!allowed) {
-          return reply.status(403).send({
-            error: { message: 'Sem permissão', statusCode: 403 },
-          });
-        }
-
-        return reply.send({
-          userId: participant.userId,
-        });
-      } catch (error) {
-        console.error('Error fetching participant user-id:', error);
-        return reply.status(500).send({
-          error: { message: 'Erro ao buscar participante', statusCode: 500 },
-        });
-      }
+    // Só quem compartilha recibo com o participante pode resolver o user_id.
+    // Mesma resposta para "não existe" e "sem acesso" (evita enumeração).
+    if (!(await canViewParticipantUser(id, viewerId))) {
+      return reply.status(404).send(NOT_FOUND);
     }
-  );
-}
+
+    const participant = await prisma.participant.findUnique({
+      where: { id },
+      select: { userId: true },
+    });
+    if (!participant?.userId) {
+      return reply.status(404).send(NOT_FOUND);
+    }
+    return { user_id: participant.userId };
+  });
+};

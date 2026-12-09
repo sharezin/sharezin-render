@@ -1,235 +1,203 @@
-import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import { prisma } from '../config/database';
-import { authenticate } from '../middleware/auth';
-import { CreateSubscriptionDto, Plan as PlanDto, UserSubscription } from '../types';
+import type { FastifyPluginAsync } from 'fastify';
+import { prisma } from '../lib/prisma.js';
+import { authenticate } from '../lib/auth.js';
+import { serializePlan } from './plans.js';
 
-function formatPlanFromDb(p: {
-  id: string;
-  name: string;
-  displayName: string;
-  description: string | null;
-  priceMonthly: unknown;
-  maxParticipantsPerReceipt: number | null;
-  maxReceiptsPerMonth: number | null;
-  maxHistoryReceipts: number | null;
-  features: unknown;
-  isActive: boolean;
-  createdAt: Date;
-  updatedAt: Date;
-}): PlanDto {
-  const features = (p.features && typeof p.features === 'object' ? p.features : {}) as Record<
-    string,
-    unknown
-  >;
-  return {
-    id: p.id,
-    name: p.name,
-    displayName: p.displayName,
-    description: p.description ?? undefined,
-    priceMonthly: Number(p.priceMonthly) || 0,
-    maxParticipantsPerReceipt: p.maxParticipantsPerReceipt,
-    maxReceiptsPerMonth: p.maxReceiptsPerMonth,
-    maxHistoryReceipts: p.maxHistoryReceipts,
-    features: features as PlanDto['features'],
-    isActive: p.isActive,
-    createdAt: p.createdAt.toISOString(),
-    updatedAt: p.updatedAt.toISOString(),
-  };
+export function addOneMonth(date: Date): Date {
+  const year = date.getUTCFullYear();
+  const month = date.getUTCMonth();
+  const day = date.getUTCDate();
+  const lastDayOfNextMonth = new Date(Date.UTC(year, month + 2, 0)).getUTCDate();
+  return new Date(
+    Date.UTC(
+      year,
+      month + 1,
+      Math.min(day, lastDayOfNextMonth),
+      date.getUTCHours(),
+      date.getUTCMinutes(),
+      date.getUTCSeconds(),
+      date.getUTCMilliseconds(),
+    ),
+  );
 }
 
-function formatSubscriptionRow(s: {
+function resolveExpiresAt(startedAt: Date | null, expiresAt: Date | null): Date | null {
+  if (expiresAt) return expiresAt;
+  if (!startedAt) return null;
+  return addOneMonth(startedAt);
+}
+
+function serializeSubscription(sub: {
   id: string;
   userId: string;
   planId: string;
   status: string;
-  startedAt: Date;
+  startedAt: Date | null;
   expiresAt: Date | null;
   cancelledAt: Date | null;
-  createdAt: Date;
-  updatedAt: Date;
-  plan?: Parameters<typeof formatPlanFromDb>[0];
-}): UserSubscription & { plan?: PlanDto } {
+  createdAt: Date | null;
+  updatedAt: Date | null;
+  plan: Parameters<typeof serializePlan>[0];
+}) {
+  const expiresAt = resolveExpiresAt(sub.startedAt, sub.expiresAt);
   return {
-    id: s.id,
-    userId: s.userId,
-    planId: s.planId,
-    plan: s.plan ? formatPlanFromDb(s.plan) : undefined,
-    status: s.status as UserSubscription['status'],
-    startedAt: s.startedAt.toISOString(),
-    expiresAt: s.expiresAt?.toISOString(),
-    cancelledAt: s.cancelledAt?.toISOString(),
-    createdAt: s.createdAt.toISOString(),
-    updatedAt: s.updatedAt.toISOString(),
+    id: sub.id,
+    user_id: sub.userId,
+    plan_id: sub.planId,
+    status: sub.status,
+    started_at: sub.startedAt,
+    expires_at: expiresAt,
+    cancelled_at: sub.cancelledAt,
+    created_at: sub.createdAt,
+    updated_at: sub.updatedAt,
+    plan: serializePlan(sub.plan),
   };
 }
 
-async function getDefaultFreePlan() {
-  return prisma.plan.findFirst({
-    where: {
-      isActive: true,
-      OR: [{ name: 'free' }, { priceMonthly: 0 }],
-    },
-    orderBy: { priceMonthly: 'asc' },
+async function cancelActiveSubscription(userId: string) {
+  const active = await prisma.userSubscription.findFirst({
+    where: { userId, status: 'active' },
+    orderBy: { startedAt: 'desc' },
   });
+
+  if (!active) return null;
+
+  const cancelledAt = new Date();
+  await prisma.userSubscription.update({
+    where: { id: active.id },
+    data: { status: 'cancelled', cancelledAt },
+  });
+
+  return { id: active.id, status: 'cancelled', cancelled_at: cancelledAt };
 }
 
-export async function subscriptionRoutes(fastify: FastifyInstance) {
-  fastify.get(
-    '/',
-    { preHandler: [authenticate] },
-    async (request: FastifyRequest, reply: FastifyReply) => {
-      try {
-        const userId = request.userPayload!.id;
+export const subscriptionsRoutes: FastifyPluginAsync = async (app) => {
+  app.get('/', { preHandler: authenticate }, async (request, reply) => {
+    const userId = request.authUser!.id;
+    const now = new Date();
 
-        const sub = await prisma.userSubscription.findFirst({
-          where: {
-            userId,
-            status: 'active',
-            OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
-          },
-          include: { plan: true },
-          orderBy: { startedAt: 'desc' },
-        });
+    const subscription = await prisma.userSubscription.findFirst({
+      where: {
+        userId,
+        status: 'active',
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+      },
+      include: { plan: true },
+      orderBy: { startedAt: 'desc' },
+    });
 
-        const freePlan = await getDefaultFreePlan();
-
-        if (!sub) {
-          return reply.send({
-            subscription: null,
-            plan: freePlan ? formatPlanFromDb(freePlan) : null,
-            expiresAt: null as string | null,
-          });
-        }
-
-        return reply.send({
-          subscription: formatSubscriptionRow(sub),
-          plan: sub.plan ? formatPlanFromDb(sub.plan) : freePlan ? formatPlanFromDb(freePlan) : null,
-          expiresAt: sub.expiresAt?.toISOString() ?? null,
-        });
-      } catch (error) {
-        console.error('Error fetching subscription:', error);
+    if (!subscription) {
+      const freePlan = await prisma.plan.findUnique({ where: { name: 'free' } });
+      if (!freePlan) {
         return reply.status(500).send({
-          error: { message: 'Erro ao buscar assinatura', statusCode: 500 },
+          error: 'Internal Server Error',
+          message: 'Plano gratuito não encontrado',
         });
       }
+      return {
+        subscription: null,
+        plan: serializePlan(freePlan),
+        expires_at: null,
+      };
     }
+
+    const serialized = serializeSubscription(subscription);
+    return {
+      subscription: serialized,
+      plan: serialized.plan,
+      expires_at: serialized.expires_at,
+    };
+  });
+
+  // ponytail: sem verificação de pagamento ainda; validar webhook/checkout antes de produção
+  app.post<{ Body: { plan_id?: string; planId?: string } }>(
+    '/',
+    { preHandler: authenticate },
+    async (request, reply) => {
+      const planId = request.body?.plan_id ?? request.body?.planId;
+      if (!planId) {
+        return reply.status(400).send({ error: 'Bad Request', message: 'ID do plano é obrigatório' });
+      }
+
+      const plan = await prisma.plan.findFirst({
+        where: { id: planId, isActive: true },
+      });
+      if (!plan) {
+        return reply.status(404).send({ error: 'Not Found', message: 'Plano não encontrado' });
+      }
+
+      const userId = request.authUser!.id;
+      const startedAt = new Date();
+      const expiresAt = addOneMonth(startedAt);
+
+      try {
+        const subscription = await prisma.$transaction(async (tx) => {
+          await tx.userSubscription.updateMany({
+            where: { userId, status: 'active' },
+            data: { status: 'cancelled', cancelledAt: startedAt },
+          });
+
+          return tx.userSubscription.create({
+            data: {
+              userId,
+              planId,
+              status: 'active',
+              startedAt,
+              expiresAt,
+            },
+            include: { plan: true },
+          });
+        });
+
+        const serialized = serializeSubscription(subscription);
+        return {
+          subscription: serialized,
+          expires_at: serialized.expires_at,
+        };
+      } catch {
+        return reply.status(500).send({
+          error: 'Internal Server Error',
+          message: 'Erro ao criar assinatura',
+        });
+      }
+    },
   );
 
-  fastify.post<{ Body: CreateSubscriptionDto }>(
+  app.put<{ Body: { action?: string } }>(
     '/',
-    { preHandler: [authenticate] },
-    async (request: FastifyRequest<{ Body: CreateSubscriptionDto }>, reply: FastifyReply) => {
-      try {
-        const userId = request.userPayload!.id;
-        const { planId } = request.body || {};
-        if (!planId) {
-          return reply.status(400).send({
-            error: { message: 'planId é obrigatório', statusCode: 400 },
-          });
-        }
-
-        const plan = await prisma.plan.findFirst({
-          where: { id: planId, isActive: true },
-        });
-        if (!plan) {
-          return reply.status(404).send({
-            error: { message: 'Plano não encontrado', statusCode: 404 },
-          });
-        }
-
-        await prisma.userSubscription.updateMany({
-          where: { userId, status: 'active' },
-          data: {
-            status: 'cancelled',
-            cancelledAt: new Date(),
-          },
-        });
-
-        const expiresAt = new Date();
-        expiresAt.setMonth(expiresAt.getMonth() + 1);
-
-        const created = await prisma.userSubscription.create({
-          data: {
-            userId,
-            planId: plan.id,
-            status: 'active',
-            startedAt: new Date(),
-            expiresAt,
-          },
-          include: { plan: true },
-        });
-
-        return reply.status(201).send({
-          subscription: formatSubscriptionRow(created),
-          expiresAt: created.expiresAt!.toISOString(),
-        });
-      } catch (error) {
-        console.error('Error creating subscription:', error);
-        return reply.status(500).send({
-          error: { message: 'Erro ao criar assinatura', statusCode: 500 },
-        });
-      }
-    }
-  );
-
-  const cancelSubscription = async (request: FastifyRequest, reply: FastifyReply) => {
-    try {
-      const userId = request.userPayload!.id;
-
-      const active = await prisma.userSubscription.findFirst({
-        where: {
-          userId,
-          status: 'active',
-        },
-        orderBy: { startedAt: 'desc' },
-      });
-
-      if (!active) {
-        return reply.status(404).send({
-          error: { message: 'Nenhuma assinatura ativa', statusCode: 404 },
-        });
-      }
-
-      const updated = await prisma.userSubscription.update({
-        where: { id: active.id },
-        data: {
-          status: 'cancelled',
-          cancelledAt: new Date(),
-        },
-      });
-
-        return reply.send({
-          message: 'Assinatura cancelada',
-          subscription: {
-            id: updated.id,
-            status: updated.status,
-            cancelledAt: updated.cancelledAt?.toISOString(),
-          },
-        });
-    } catch (error) {
-      console.error('Error cancelling subscription:', error);
-      return reply.status(500).send({
-        error: { message: 'Erro ao cancelar assinatura', statusCode: 500 },
-      });
-    }
-  };
-
-  fastify.put<{ Body: { action?: string } }>(
-    '/',
-    { preHandler: [authenticate] },
-    async (request: FastifyRequest<{ Body: { action?: string } }>, reply: FastifyReply) => {
+    { preHandler: authenticate },
+    async (request, reply) => {
       if (request.body?.action !== 'cancel') {
-        return reply.status(400).send({
-          error: { message: 'Body deve ser { "action": "cancel" }', statusCode: 400 },
+        return reply.status(400).send({ error: 'Bad Request', message: 'Ação inválida' });
+      }
+
+      const cancelled = await cancelActiveSubscription(request.authUser!.id);
+      if (!cancelled) {
+        return reply.status(404).send({
+          error: 'Not Found',
+          message: 'Nenhuma assinatura ativa encontrada',
         });
       }
-      return cancelSubscription(request, reply);
-    }
+
+      return {
+        message: 'Assinatura cancelada com sucesso',
+        subscription: cancelled,
+      };
+    },
   );
 
-  fastify.post(
-    '/cancel',
-    { preHandler: [authenticate] },
-    cancelSubscription
-  );
-}
+  app.post('/cancel', { preHandler: authenticate }, async (request, reply) => {
+    const cancelled = await cancelActiveSubscription(request.authUser!.id);
+    if (!cancelled) {
+      return reply.status(404).send({
+        error: 'Not Found',
+        message: 'Nenhuma assinatura ativa encontrada',
+      });
+    }
+
+    return {
+      message: 'Assinatura cancelada com sucesso',
+      subscription: cancelled,
+    };
+  });
+};

@@ -1,57 +1,43 @@
-import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { prisma } from '../config/database';
-import { Plan as PlanDto, PlanFeatures } from '../types';
+import type { FastifyPluginAsync } from 'fastify';
+import { prisma } from '../lib/prisma.js';
 
-function formatPlan(p: {
+export function serializePlan(plan: {
   id: string;
   name: string;
   displayName: string;
   description: string | null;
-  priceMonthly: unknown;
+  priceMonthly: number | null;
   maxParticipantsPerReceipt: number | null;
   maxReceiptsPerMonth: number | null;
   maxHistoryReceipts: number | null;
   features: unknown;
-  isActive: boolean;
-  createdAt: Date;
-  updatedAt: Date;
-}): PlanDto {
-  const features = (p.features && typeof p.features === 'object'
-    ? p.features
-    : {}) as PlanFeatures;
-
+  isActive: boolean | null;
+  createdAt?: Date | null;
+  updatedAt?: Date | null;
+}) {
   return {
-    id: p.id,
-    name: p.name,
-    displayName: p.displayName,
-    description: p.description ?? undefined,
-    priceMonthly: Number(p.priceMonthly) || 0,
-    maxParticipantsPerReceipt: p.maxParticipantsPerReceipt,
-    maxReceiptsPerMonth: p.maxReceiptsPerMonth,
-    maxHistoryReceipts: p.maxHistoryReceipts,
-    features,
-    isActive: p.isActive,
-    createdAt: p.createdAt.toISOString(),
-    updatedAt: p.updatedAt.toISOString(),
+    id: plan.id,
+    name: plan.name,
+    display_name: plan.displayName,
+    description: plan.description,
+    price_monthly: plan.priceMonthly ?? 0,
+    max_participants_per_receipt: plan.maxParticipantsPerReceipt,
+    max_receipts_per_month: plan.maxReceiptsPerMonth,
+    max_history_receipts: plan.maxHistoryReceipts,
+    features: plan.features ?? {},
+    is_active: plan.isActive ?? true,
+    created_at: plan.createdAt ?? null,
+    updated_at: plan.updatedAt ?? null,
   };
 }
 
-export async function planRoutes(fastify: FastifyInstance) {
-  fastify.get('/', async (_request: FastifyRequest, reply: FastifyReply) => {
-    try {
-      const rows = await prisma.plan.findMany({
-        where: { isActive: true },
-        orderBy: [{ priceMonthly: 'asc' }, { displayName: 'asc' }],
-      });
+export const plansRoutes: FastifyPluginAsync = async (app) => {
+  app.get('/', async () => {
+    const plans = await prisma.plan.findMany({
+      where: { isActive: true },
+      orderBy: { priceMonthly: 'asc' },
+    });
 
-      return reply.send({
-        plans: rows.map(formatPlan),
-      });
-    } catch (error) {
-      console.error('Error listing plans:', error);
-      return reply.status(500).send({
-        error: { message: 'Erro ao listar planos', statusCode: 500 },
-      });
-    }
+    return { plans: plans.map(serializePlan) };
   });
-}
+};
