@@ -125,6 +125,18 @@ export async function syncPending(tx: Tx, receiptId: string, pending: PendingInp
   }
 }
 
+export async function getUserParticipantIdsOnReceipt(
+  tx: Tx,
+  receiptId: string,
+  userId: string,
+): Promise<string[]> {
+  const links = await tx.receiptParticipant.findMany({
+    where: { receiptId, participant: { userId } },
+    select: { participantId: true },
+  });
+  return links.map((l) => l.participantId);
+}
+
 export async function syncDeletionRequests(tx: Tx, receiptId: string, requests: DeletionInput[]) {
   await tx.deletionRequest.deleteMany({
     where: { receiptId, id: { notIn: requests.map((r) => r.id) } },
@@ -161,6 +173,61 @@ export async function syncDeletionRequests(tx: Tx, receiptId: string, requests: 
   }
 }
 
+/**
+ * Participante: só pede/cancela exclusão dos próprios itens.
+ * Não remove requests de outros (rejeitar/aceitar = só criador).
+ */
+export async function syncDeletionRequestsAsParticipant(
+  tx: Tx,
+  receiptId: string,
+  userId: string,
+  requests: DeletionInput[],
+): Promise<void> {
+  const myIds = new Set(await getUserParticipantIdsOnReceipt(tx, receiptId, userId));
+  if (myIds.size === 0) return;
+
+  const mineIncoming = requests.filter((r) => myIds.has(r.participant_id));
+  const incomingIds = mineIncoming.map((r) => r.id);
+
+  await tx.deletionRequest.deleteMany({
+    where: {
+      receiptId,
+      participantId: { in: [...myIds] },
+      id: { notIn: incomingIds },
+    },
+  });
+
+  for (const r of mineIncoming) {
+    const item = await tx.receiptItem.findFirst({
+      where: { id: r.item_id, receiptId },
+      select: { id: true, participantId: true },
+    });
+    // Só item do próprio participante
+    if (!item || !myIds.has(item.participantId)) continue;
+
+    const requestedAt = r.requested_at ? new Date(r.requested_at) : undefined;
+    const existing = await tx.deletionRequest.findUnique({ where: { id: r.id }, select: { id: true } });
+
+    if (existing) {
+      await tx.deletionRequest.update({
+        where: { id: r.id },
+        data: { itemId: r.item_id, participantId: r.participant_id, requestedAt },
+      });
+      continue;
+    }
+
+    await tx.deletionRequest.create({
+      data: {
+        id: r.id,
+        receiptId,
+        itemId: r.item_id,
+        participantId: r.participant_id,
+        requestedAt,
+      },
+    });
+  }
+}
+
 // Retorna itens novos (para disparar notificações). Remove itens ausentes e suas solicitações.
 export async function syncItems(tx: Tx, receiptId: string, items: ItemInput[]): Promise<ItemInput[]> {
   const existing = await tx.receiptItem.findMany({ where: { receiptId }, select: { id: true } });
@@ -189,6 +256,50 @@ export async function syncItems(tx: Tx, receiptId: string, items: ItemInput[]): 
       create: { id: item.id, receiptId, ...data },
       update: data,
     });
+  }
+
+  return newItems;
+}
+
+/**
+ * Participante: só adiciona itens próprios.
+ * Editar e apagar = só criador (edição/aceite de exclusão).
+ */
+export async function syncItemsAsParticipant(
+  tx: Tx,
+  receiptId: string,
+  userId: string,
+  items: ItemInput[],
+): Promise<ItemInput[]> {
+  const myIds = new Set(await getUserParticipantIdsOnReceipt(tx, receiptId, userId));
+  if (myIds.size === 0) return [];
+
+  const existing = await tx.receiptItem.findMany({
+    where: { receiptId },
+    select: { id: true },
+  });
+  const existingIds = new Set(existing.map((i) => i.id));
+
+  // Ignora updates: item já existente não muda via participante
+  const toCreate = items.filter(
+    (item) => !existingIds.has(item.id) && myIds.has(item.participant_id),
+  );
+
+  const newItems: ItemInput[] = [];
+  for (const item of toCreate) {
+    const addedAt = item.added_at ? new Date(item.added_at) : undefined;
+    await tx.receiptItem.create({
+      data: {
+        id: item.id,
+        receiptId,
+        name: item.name,
+        quantity: item.quantity,
+        price: item.price,
+        participantId: item.participant_id,
+        addedAt,
+      },
+    });
+    newItems.push(item);
   }
 
   return newItems;

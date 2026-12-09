@@ -390,13 +390,36 @@ describe('POST /api/receipts/:id/participants/:participantId/close', () => {
     expect(db.receiptParticipant.update).not.toHaveBeenCalled();
   });
 
-  it('retorna 403 quando não é o criador', async () => {
+  it('retorna 403 quando participante tenta fechar outro', async () => {
     db.receipt.findUnique.mockResolvedValue({ creatorId: 'user-2', isClosed: false });
+    db.receiptParticipant.findFirst.mockResolvedValue({
+      id: 'rp-2',
+      isClosed: false,
+      participant: { userId: 'user-3' },
+    });
 
     const res = await app.inject({ method: 'POST', url: '/api/receipts/r-1/participants/pp-2/close' });
 
     expect(res.statusCode).toBe(403);
     expect(db.receiptParticipant.update).not.toHaveBeenCalled();
+  });
+
+  it('permite participante fechar a própria participação', async () => {
+    db.receipt.findUnique.mockResolvedValue({ creatorId: 'user-2', isClosed: false });
+    db.receiptParticipant.findFirst.mockResolvedValue({
+      id: 'rp-1',
+      isClosed: false,
+      participant: { userId: 'user-1' },
+    });
+    vi.mocked(fetchReceipt).mockResolvedValue(fixtureReceipt() as never);
+
+    const res = await app.inject({ method: 'POST', url: '/api/receipts/r-1/participants/pp-1/close' });
+
+    expect(res.statusCode).toBe(200);
+    expect(db.receiptParticipant.update).toHaveBeenCalledWith({
+      where: { id: 'rp-1' },
+      data: { isClosed: true },
+    });
   });
 
   it('retorna 400 quando o recibo está fechado', async () => {
@@ -417,9 +440,13 @@ describe('POST /api/receipts/:id/participants/:participantId/close', () => {
     expect(res.statusCode).toBe(404);
   });
 
-  it('impede o criador de fechar a própria participação por este endpoint', async () => {
+  it('impede o criador de fechar a própria participação sem transferir', async () => {
     db.receipt.findUnique.mockResolvedValue({ creatorId: 'user-1', isClosed: false });
-    db.receiptParticipant.findFirst.mockResolvedValue({ id: 'rp-1', participant: { userId: 'user-1' } });
+    db.receiptParticipant.findFirst.mockResolvedValue({
+      id: 'rp-1',
+      isClosed: false,
+      participant: { userId: 'user-1' },
+    });
 
     const res = await app.inject({ method: 'POST', url: '/api/receipts/r-1/participants/pp-1/close' });
 
@@ -429,7 +456,11 @@ describe('POST /api/receipts/:id/participants/:participantId/close', () => {
 
   it('marca apenas o vínculo ReceiptParticipant como fechado (não global)', async () => {
     db.receipt.findUnique.mockResolvedValue({ creatorId: 'user-1', isClosed: false });
-    db.receiptParticipant.findFirst.mockResolvedValue({ id: 'rp-2', participant: { userId: 'user-2' } });
+    db.receiptParticipant.findFirst.mockResolvedValue({
+      id: 'rp-2',
+      isClosed: false,
+      participant: { userId: 'user-2' },
+    });
     vi.mocked(fetchReceipt).mockResolvedValue(fixtureReceipt() as never);
 
     const res = await app.inject({ method: 'POST', url: '/api/receipts/r-1/participants/pp-2/close' });

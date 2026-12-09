@@ -188,7 +188,9 @@ export const receiptActionsRoutes: FastifyPluginAsync = async (app) => {
     return { receipt: serializeReceipt(full!) };
   });
 
-  // Criador fecha a participação de outro participante apenas neste recibo
+  // Fecha participação neste recibo:
+  // - participante: só a própria
+  // - criador: a de outro (própria → transferir criador antes)
   app.post<{ Params: { id: string; participantId: string } }>(
     '/:id/participants/:participantId/close',
     async (request, reply) => {
@@ -202,24 +204,32 @@ export const receiptActionsRoutes: FastifyPluginAsync = async (app) => {
       if (!receipt) {
         return reply.status(404).send(notFound('Recibo não encontrado'));
       }
-      if (receipt.creatorId !== user.id) {
-        return reply.status(403).send(forbidden('Apenas o criador pode fechar participações'));
-      }
       if (receipt.isClosed) {
         return reply.status(400).send(badRequest('Não é possível fechar participações em um recibo fechado'));
       }
 
       const link = await prisma.receiptParticipant.findFirst({
         where: { receiptId, participantId },
-        select: { id: true, participant: { select: { userId: true } } },
+        select: { id: true, isClosed: true, participant: { select: { userId: true } } },
       });
       if (!link) {
         return reply.status(404).send(notFound('Participante não encontrado neste recibo'));
       }
-      if (link.participant.userId === user.id) {
-        return reply
-          .status(403)
-          .send(forbidden('Use a opção "Fechar Minha Participação" para fechar sua própria participação'));
+
+      const isSelf = link.participant.userId === user.id;
+      const isCreator = receipt.creatorId === user.id;
+
+      if (isSelf && isCreator) {
+        return reply.status(403).send(
+          forbidden('Transfira a responsabilidade do recibo antes de fechar sua participação'),
+        );
+      }
+      if (!isSelf && !isCreator) {
+        return reply.status(403).send(forbidden('Apenas o criador pode fechar a participação de outros'));
+      }
+      if (link.isClosed) {
+        const full = await fetchReceipt(receiptId);
+        return { receipt: serializeReceipt(full!) };
       }
 
       await prisma.receiptParticipant.update({

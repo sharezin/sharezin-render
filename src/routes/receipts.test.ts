@@ -39,7 +39,9 @@ vi.mock('../services/receiptService.js', () => ({
   syncParticipants: vi.fn(),
   syncPending: vi.fn(),
   syncDeletionRequests: vi.fn(),
+  syncDeletionRequestsAsParticipant: vi.fn(),
   syncItems: vi.fn(async () => []),
+  syncItemsAsParticipant: vi.fn(async () => []),
 }));
 
 vi.mock('../services/planService.js', () => ({
@@ -333,22 +335,99 @@ describe('PUT /receipts/:id', () => {
     expect(db.$transaction).not.toHaveBeenCalled();
   });
 
-  it('participante não altera pendentes nem participantes', async () => {
+  it('participante adiciona itens mesmo com participants/pending no body (campos ignorados)', async () => {
+    const tx = fakeTx();
+    tx.receiptItem.findMany.mockResolvedValue([{ quantity: 1, price: 40 }]);
+    db.$transaction.mockImplementation(async (fn: (t: typeof tx) => unknown) => fn(tx));
     db.receipt.findUnique.mockResolvedValue({ creatorId: 'outro', isClosed: false, serviceChargePercent: 0, cover: 0 });
     vi.mocked(checkReceiptAccess).mockResolvedValue({
       hasAccess: true,
       isCreator: false,
       isParticipant: true,
     });
+    vi.mocked(fetchReceipt).mockResolvedValue(fixtureReceipt() as never);
+    const {
+      syncItems,
+      syncItemsAsParticipant,
+      syncParticipants,
+      syncPending,
+    } = await import('../services/receiptService.js');
+    vi.mocked(syncItemsAsParticipant).mockResolvedValueOnce([
+      { id: 'i-1', name: 'Pizza', quantity: 1, price: 40, participant_id: 'p-1' },
+    ]);
 
     const res = await app.inject({
       method: 'PUT',
       url: '/receipts/r-1',
-      payload: { pending_participants: [] },
+      payload: {
+        participants: [{ id: 'p-1', name: 'Hack' }],
+        pending_participants: [],
+        items: [{ id: 'i-1', name: 'Pizza', quantity: 1, price: 40, participant_id: 'p-1' }],
+      },
     });
 
-    expect(res.statusCode).toBe(403);
-    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(res.statusCode).toBe(200);
+    expect(syncItemsAsParticipant).toHaveBeenCalled();
+    expect(syncItems).not.toHaveBeenCalled();
+    expect(syncParticipants).not.toHaveBeenCalled();
+    expect(syncPending).not.toHaveBeenCalled();
+  });
+
+  it('participante synca deletion_requests via helper restrito (não o do criador)', async () => {
+    const tx = fakeTx();
+    db.$transaction.mockImplementation(async (fn: (t: typeof tx) => unknown) => fn(tx));
+    db.receipt.findUnique.mockResolvedValue({ creatorId: 'outro', isClosed: false, serviceChargePercent: 0, cover: 0 });
+    vi.mocked(checkReceiptAccess).mockResolvedValue({
+      hasAccess: true,
+      isCreator: false,
+      isParticipant: true,
+    });
+    vi.mocked(fetchReceipt).mockResolvedValue(fixtureReceipt() as never);
+    const { syncDeletionRequests, syncDeletionRequestsAsParticipant } = await import(
+      '../services/receiptService.js'
+    );
+
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/receipts/r-1',
+      payload: {
+        deletion_requests: [{ id: 'd-1', item_id: 'i-1', participant_id: 'p-1' }],
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(syncDeletionRequestsAsParticipant).toHaveBeenCalled();
+    expect(syncDeletionRequests).not.toHaveBeenCalled();
+  });
+
+  it('criador synca deletion_requests e pode apagar itens (aceitar exclusão)', async () => {
+    const tx = fakeTx();
+    tx.receiptItem.findMany.mockResolvedValue([]);
+    db.$transaction.mockImplementation(async (fn: (t: typeof tx) => unknown) => fn(tx));
+    db.receipt.findUnique.mockResolvedValue({ creatorId: 'user-1', isClosed: false, serviceChargePercent: 0, cover: 0 });
+    vi.mocked(checkReceiptAccess).mockResolvedValue({
+      hasAccess: true,
+      isCreator: true,
+      isParticipant: false,
+    });
+    vi.mocked(fetchReceipt).mockResolvedValue(fixtureReceipt() as never);
+    const { syncDeletionRequests, syncDeletionRequestsAsParticipant, syncItems, syncItemsAsParticipant } =
+      await import('../services/receiptService.js');
+
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/receipts/r-1',
+      payload: {
+        deletion_requests: [],
+        items: [],
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(syncDeletionRequests).toHaveBeenCalled();
+    expect(syncDeletionRequestsAsParticipant).not.toHaveBeenCalled();
+    expect(syncItems).toHaveBeenCalled();
+    expect(syncItemsAsParticipant).not.toHaveBeenCalled();
   });
 
   it('participante não altera título e total é recalculado no servidor (ignora cliente)', async () => {

@@ -9,7 +9,9 @@ import {
   getReceiptParticipantsWithUserId,
   receiptInclude,
   syncDeletionRequests,
+  syncDeletionRequestsAsParticipant,
   syncItems,
+  syncItemsAsParticipant,
   syncParticipants,
   syncPending,
   type DeletionInput,
@@ -305,12 +307,9 @@ export const receiptsRoutes: FastifyPluginAsync = async (app) => {
         });
       }
 
-      if (!permission.isCreator && (body.participants !== undefined || body.pending_participants !== undefined)) {
-        return reply.status(403).send({
-          error: 'Forbidden',
-          message: 'Apenas o criador pode alterar participantes',
-        });
-      }
+      // Participante: itens próprios + pedido/cancelamento de exclusão dos próprios.
+      // Só criador remove item (aceita) ou limpa request alheia (rejeita).
+      // participants / pending_participants no body são ignorados se não for criador.
 
       // ponytail: checagem de limite fora do $transaction é aceitável para MVP; mover para serializable tx se houver concorrência alta
       if (permission.isCreator && Array.isArray(body.pending_participants)) {
@@ -352,11 +351,21 @@ export const receiptsRoutes: FastifyPluginAsync = async (app) => {
         if (permission.isCreator && Array.isArray(body.pending_participants)) {
           await syncPending(tx, receiptId, body.pending_participants);
         }
+
         if (Array.isArray(body.deletion_requests)) {
-          await syncDeletionRequests(tx, receiptId, body.deletion_requests);
+          if (permission.isCreator) {
+            await syncDeletionRequests(tx, receiptId, body.deletion_requests);
+          } else {
+            await syncDeletionRequestsAsParticipant(tx, receiptId, user.id, body.deletion_requests);
+          }
         }
 
-        const items = Array.isArray(body.items) ? await syncItems(tx, receiptId, body.items) : [];
+        let items: ItemInput[] = [];
+        if (Array.isArray(body.items)) {
+          items = permission.isCreator
+            ? await syncItems(tx, receiptId, body.items)
+            : await syncItemsAsParticipant(tx, receiptId, user.id, body.items);
+        }
 
         // Recalcula total no servidor quando itens, taxa ou cover mudam (nunca confia no cliente)
         if (
