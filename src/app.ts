@@ -14,12 +14,13 @@ export async function buildApp() {
   // POST/DELETE sem body + Content-Type: application/json (client legado) → {} em vez de 400
   app.removeContentTypeParser('application/json');
   app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
-    if (!body || body.length === 0) {
+    const raw = typeof body === 'string' ? body : Buffer.isBuffer(body) ? body.toString('utf8') : '';
+    if (!raw) {
       done(null, {});
       return;
     }
     try {
-      done(null, JSON.parse(body));
+      done(null, JSON.parse(raw));
     } catch (err) {
       done(err as Error, undefined);
     }
