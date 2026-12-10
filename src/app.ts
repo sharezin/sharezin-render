@@ -11,6 +11,20 @@ import { participantsRoutes } from './routes/participants.js';
 export async function buildApp() {
   const app = Fastify({ logger: true });
 
+  // POST/DELETE sem body + Content-Type: application/json (client legado) → {} em vez de 400
+  app.removeContentTypeParser('application/json');
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
+    if (!body || body.length === 0) {
+      done(null, {});
+      return;
+    }
+    try {
+      done(null, JSON.parse(body));
+    } catch (err) {
+      done(err as Error, undefined);
+    }
+  });
+
   await app.register(cors, {
     origin: config.corsOrigins,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
