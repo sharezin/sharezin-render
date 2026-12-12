@@ -1,6 +1,7 @@
 import Fastify, { type FastifyError } from 'fastify';
 import cors from '@fastify/cors';
 import { config } from './config.js';
+import { healthRoutes } from './routes/health.js';
 import { authRoutes } from './routes/auth.js';
 import { notificationsRoutes } from './routes/notifications.js';
 import { receiptsRoutes } from './routes/receipts.js';
@@ -45,7 +46,7 @@ export async function buildApp() {
     return reply.status(status).send({ error: err.name, message: err.message });
   });
 
-  app.get('/health', async () => ({ status: 'ok' }));
+  await app.register(healthRoutes);
 
   await app.register(authRoutes, { prefix: '/api/auth' });
   await app.register(notificationsRoutes, { prefix: '/api/notifications' });
