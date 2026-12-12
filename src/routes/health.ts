@@ -1,4 +1,5 @@
 import type { FastifyPluginAsync } from 'fastify';
+import { lifecycle } from '../lib/lifecycle.js';
 import { prisma } from '../lib/prisma.js';
 
 const READY_TIMEOUT_MS = 3_000;
@@ -25,6 +26,9 @@ export const healthRoutes: FastifyPluginAsync = async (app) => {
 
   // Readiness: API pronta pra tráfego. 503 se Postgres não responde.
   app.get('/health/ready', async (request, reply) => {
+    if (lifecycle.shuttingDown) {
+      return reply.status(503).send({ status: 'not_ready' });
+    }
     try {
       await withTimeout(prisma.$queryRaw`SELECT 1`, READY_TIMEOUT_MS);
       return { status: 'ready' };

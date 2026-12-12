@@ -1,6 +1,7 @@
-import Fastify, { type FastifyError } from 'fastify';
+import Fastify, { LogController, type FastifyError } from 'fastify';
 import cors from '@fastify/cors';
 import { config } from './config.js';
+import { isHealthProbePath } from './lib/healthPath.js';
 import { healthRoutes } from './routes/health.js';
 import { authRoutes } from './routes/auth.js';
 import { notificationsRoutes } from './routes/notifications.js';
@@ -10,7 +11,15 @@ import { dashboardRoutes } from './routes/dashboard.js';
 import { participantsRoutes } from './routes/participants.js';
 
 export async function buildApp() {
-  const app = Fastify({ logger: true });
+  const app = Fastify({
+    logger: true,
+    // Uptime Kuma pinga /health* a cada 60s; request log desses probes só polui stdout.
+    logController: new LogController({
+      disableRequestLogging: (req) => isHealthProbePath(req.url),
+    }),
+    // Keep-alive ocioso não segura o close no deploy.
+    forceCloseConnections: 'idle',
+  });
 
   await app.register(cors, {
     origin: config.corsOrigins,
